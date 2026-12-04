@@ -630,13 +630,16 @@ class TpuPlatform(Platform):
         return cls.dist_backend
 
     @classmethod
-    def _prepare_singlehost_tpu_env(cls, world_size: int) -> None:
+    def _prepare_singlehost_tpu_env(
+        cls, world_size: int, *, topology_size: int | None = None
+    ) -> None:
         """Set TORCH_TPU_* env vars needed by PjRt initialization.
 
         For world_size > 1, topology is looked up via PCI scan using
         world_size (not auto-detected chip count) so slicebuilder and topology
-        match the actual number of workers. A single TPU does not need the
-        distributed PjRt bootstrap.
+        match the actual number of workers. Dense DP reserves ports for all
+        local workers but supplies the size of one replica as topology_size.
+        A single TPU does not need the distributed PjRt bootstrap.
         """
         os.environ.setdefault("TORCH_TPU_XPROF_SESSION_ID", str(time.time_ns()))
 
@@ -667,7 +670,9 @@ class TpuPlatform(Platform):
         # would fail: this process only has world_size's local share of
         # chips, not the whole cross-host slice.
         if "TORCH_TPU_TOPOLOGY" not in os.environ:
-            os.environ["TORCH_TPU_TOPOLOGY"] = cls._get_tpu_topology(world_size)
+            os.environ["TORCH_TPU_TOPOLOGY"] = cls._get_tpu_topology(
+                topology_size if topology_size is not None else world_size
+            )
 
     @classmethod
     def _get_tpu_topology(cls, world_size: int) -> str:
@@ -1095,6 +1100,34 @@ class TpuPlatform(Platform):
 
         is_hybrid = model_config.is_hybrid if model_config is not None else False
         speculative_config = vllm_config.speculative_config
+        additional = vllm_config.additional_config
+        if (
+            isinstance(additional, dict)
+            and additional.get("remote_draft") is not None
+            and (speculative_config is None or speculative_config.method != "ngram")
+        ):
+            raise ValueError(
+                "Remote draft requires the synchronous ngram scheduler path."
+            )
+        if (
+            isinstance(additional, dict)
+            and (remote_draft := additional.get("remote_draft"))
+            and remote_draft.get("request_scheduling")
+        ):
+            scheduler_cls = (
+                "vllm_torchtpu.core.remote_draft_scheduler.RemoteDraftScheduler"
+            )
+            if (
+                scheduler_config.scheduler_cls not in (None, scheduler_cls)
+                or scheduler_config.async_scheduling
+                or vllm_config.parallel_config.pipeline_parallel_size != 1
+                or vllm_config.parallel_config.enable_expert_parallel
+            ):
+                raise ValueError(
+                    "Remote draft request scheduling requires the default "
+                    "synchronous scheduler without PP or EP."
+                )
+            scheduler_config.scheduler_cls = scheduler_cls
         if speculative_config is not None and (
             speculative_config.rejection_sample_method not in ("standard", "synthetic")
         ):
@@ -1224,8 +1257,16 @@ class TpuPlatform(Platform):
                 if not prepare_mp_multihost_dp_env(
                     parallel_config, parallel_config.world_size_across_dp
                 ):
+                    # Dense DP workers slice these addresses by replica.
+                    topology_size = (
+                        parallel_config.world_size
+                        if not parallel_config.enable_expert_parallel
+                        and parallel_config.world_size > 1
+                        else None
+                    )
                     cls._prepare_singlehost_tpu_env(
-                        parallel_config.world_size_across_dp
+                        parallel_config.world_size_across_dp,
+                        topology_size=topology_size,
                     )
             else:
                 # vLLM hands each DP engine a ParallelConfig with

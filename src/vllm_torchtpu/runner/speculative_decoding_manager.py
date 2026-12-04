@@ -22,6 +22,7 @@ from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.remote_draft import RemoteDraftProposer
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -215,15 +216,22 @@ class SpeculativeDecodingManager:
             )
         assert self.runner.speculative_config is not None
         if self.runner.speculative_config.method == "ngram":
-            assert isinstance(self.runner.drafter, NgramProposer)
+            assert isinstance(self.runner.drafter, (NgramProposer, RemoteDraftProposer))
             assert sampled_token_ids is not None
             assert scheduler_output is not None
-            self._draft_token_ids = self.runner.drafter.propose(
-                scheduler_output.num_spec_tokens_to_schedule,
+            k = scheduler_output.num_spec_tokens_to_schedule
+            batch = self.runner.input_batch
+            inputs = (
                 sampled_token_ids[:num_reqs],
-                self.runner.input_batch.num_tokens_no_spec,
-                self.runner.input_batch.token_ids_cpu,
+                batch.num_tokens_no_spec,
+                batch.token_ids_cpu,
             )
+            if isinstance(self.runner.drafter, RemoteDraftProposer):
+                self._draft_token_ids = self.runner.drafter.propose(
+                    k if batch.all_greedy else 0, *inputs, batch.req_ids[:num_reqs]
+                )
+            else:
+                self._draft_token_ids = self.runner.drafter.propose(k, *inputs)
             return None
         elif self.runner._is_async_drafter:
             drafter = self.runner._async_drafter
