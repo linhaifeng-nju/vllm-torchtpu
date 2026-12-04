@@ -509,6 +509,16 @@ class TPUWorker(WorkerBase):
         # f"hbm={utils.hbm_usage_gb(self.devices)}GiB")
         vllm_utils.report_usage_stats(self.vllm_config)
 
+    def ssd_draft_cache_shape(self) -> tuple[int, int]:
+        from vllm_torchtpu.spec_decode.draft_server import draft_cache_shape
+
+        return draft_cache_shape(self)
+
+    def ssd_draft_forward(self, rows, copies, steps, top_count: int):
+        from vllm_torchtpu.spec_decode.draft_server import draft_forward
+
+        return draft_forward(self, rows, copies, steps, top_count)
+
     def _kv_cache_size_pinned(self) -> bool:
         """Whether every rank's KV block count is already fixed by
         `num_gpu_blocks_override`, set by the user or by the runner's uniform

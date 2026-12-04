@@ -217,6 +217,7 @@ from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.draft_model import DraftModelProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+from vllm_torchtpu.spec_decode.remote_draft import RemoteDraftProposer
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     fit_rows,
@@ -398,6 +399,11 @@ def _spec_logprob_row_tokens(
     out = torch.zeros(num_rows + 1, dtype=torch.int64, device=next_tokens.device)
     out = out.scatter(0, rows.flatten(), tokens.flatten())
     return out[:num_rows, None]
+
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def _gather_draft_seed(seed_ids: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    return seed_ids[:, 0].index_select(0, rows)
 
 
 @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
@@ -706,7 +712,9 @@ def _find_topk_indices_buffer(model: torch.nn.Module) -> torch.Tensor | None:
 #      compiled before the first real request.
 class TPUModelRunner(GPUModelRunner):
     # pyrefly: ignore[bad-override-mutable-attribute]
-    drafter: NgramProposer | DFlashProposer | Eagle3Proposer | None
+    drafter: (
+        NgramProposer | DFlashProposer | Eagle3Proposer | RemoteDraftProposer | None
+    )
     # pyrefly: ignore[bad-override-mutable-attribute]
     rejection_sampler: RejectionSampler | None
     # pyrefly: ignore[bad-override-mutable-attribute]
@@ -1533,7 +1541,20 @@ class TPUModelRunner(GPUModelRunner):
                 self.speculative_config, self.device
             )
             if self.speculative_config.method == "ngram":
-                self.drafter = NgramProposer(self.vllm_config)
+                additional = self.vllm_config.additional_config
+                remote_draft = (
+                    additional.get("remote_draft")
+                    if isinstance(additional, dict)
+                    else None
+                )
+                if remote_draft is None:
+                    self.drafter = NgramProposer(self.vllm_config)
+                elif not remote_draft.get("request_scheduling"):
+                    self.drafter = RemoteDraftProposer(
+                        remote_draft["endpoint"],
+                        self.max_model_len,
+                        self.model_config.get_vocab_size(),
+                    )
             elif self.speculative_config.uses_draft_model():
                 self.drafter = DraftModelProposer(self, self.vllm_config)
             elif self.speculative_config.method == "dflash":
@@ -2942,6 +2963,8 @@ class TPUModelRunner(GPUModelRunner):
             | (scheduler_output.preempted_req_ids or set())
             | scheduler_output.scheduled_cached_reqs.resumed_req_ids
         )
+        if invalidated_req_ids and isinstance(self.drafter, RemoteDraftProposer):
+            self.drafter.forget(invalidated_req_ids)
         for req_id in invalidated_req_ids:
             self._mamba_state_pos.pop(req_id, None)
             slot = self._mamba_slot_by_req_id.pop(req_id, None)
@@ -4361,6 +4384,8 @@ class TPUModelRunner(GPUModelRunner):
         self,
         scheduler_output: "SchedulerOutput",
         intermediate_tensors: IntermediateTensors | None = None,
+        *,
+        draft_seed: tuple[torch.Tensor, dict[str, int]] | None = None,
     ) -> ModelRunnerOutput | AsyncTPUModelRunnerOutput | None:
         if self.execute_model_state is not None:
             raise RuntimeError(
@@ -4561,6 +4586,18 @@ class TPUModelRunner(GPUModelRunner):
             input_ids = self._apply_async_token_substitution(
                 self.input_ids, cur_input_indices, pre_next_tokens_indices
             )
+            if draft_seed is not None:
+                seed_ids, seed_rows = draft_seed
+                layout = self._last_sequence_layout_plan
+                assert layout is not None and layout.kind is SequenceLayoutKind.ALL
+                batch_ids = self.input_batch.req_ids[start_index:end_index]
+                assert all(
+                    scheduler_output.num_scheduled_tokens[r] == 1 for r in batch_ids
+                )
+                indices = [seed_rows[r] for r in batch_ids]
+                indices.extend([0] * (input_ids.shape[0] - num_reqs))
+                gather_rows = torch.tensor(indices, dtype=torch.int32).to(self.device)
+                input_ids = _gather_draft_seed(seed_ids, gather_rows)
             # Async spec: the drafts the target verifies live in the substituted
             # input_ids (host input_ids_cpu holds placeholders), so re-source the
             # rejection sampler's draft_token_ids from the device.
@@ -6222,7 +6259,11 @@ class TPUModelRunner(GPUModelRunner):
 
                     req_state.output_token_ids.extend(valid_tokens)
 
-            if self.speculative_config and self.speculative_config.method == "ngram":
+            if (
+                self.speculative_config
+                and self.speculative_config.method == "ngram"
+                and self.drafter is not None
+            ):
                 # ngram drafts on the host from the committed token ids, so it
                 # must run after materialization; eagle3/dflash were already proposed
                 # from device state by the unified call above.

@@ -200,6 +200,25 @@ def test_prepare_singlehost_tpu_env_keeps_inherited_slice_bootstrap(monkeypatch)
     assert os.environ["TORCH_TPU_TOPOLOGY"] == "2,2,1,2"
 
 
+def test_prepare_singlehost_dense_dp_reserves_ports_for_all_replicas(monkeypatch):
+    monkeypatch.delenv("TORCH_TPU_TOPOLOGY", raising=False)
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "")
+    monkeypatch.setenv("MASTER_PORT", "29700")
+    with (
+        patch.object(
+            TpuPlatform, "_get_tpu_topology", return_value="1,1,1,2"
+        ) as topology,
+        patch.object(
+            tpu_platform.portpicker, "pick_unused_port", side_effect=range(29800, 29806)
+        ),
+    ):
+        TpuPlatform._prepare_singlehost_tpu_env(6, topology_size=2)
+
+    topology.assert_called_once_with(2)
+    assert os.environ["TORCH_TPU_TOPOLOGY"] == "1,1,1,2"
+    assert len(os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")) == 6
+
+
 @pytest.mark.parametrize("inherited_endpoint", [False, True])
 def test_singlehost_workers_share_native_endpoint_with_filestore(
     monkeypatch, tmp_path, inherited_endpoint
